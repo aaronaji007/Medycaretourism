@@ -1,11 +1,11 @@
 import "server-only";
 
-import { readFile, writeFile, mkdir } from "fs/promises";
+import { readFile } from "fs/promises";
 import path from "path";
 import { randomBytes, scrypt as scryptCb, timingSafeEqual } from "crypto";
 import { promisify } from "util";
 import { cookies, headers } from "next/headers";
-import { put, list, del } from "@vercel/blob";
+import { list } from "@vercel/blob";
 import {
   SESSION_COOKIE,
   SESSION_TTL_SECONDS,
@@ -13,6 +13,12 @@ import {
   verifySession,
   type SessionPayload,
 } from "./session-token";
+import { mutateDirectory, readDirectory } from "./admin-directory";
+import {
+  permissionsForRole,
+  type AdminUserRecord,
+  type Permission,
+} from "./admin-permissions";
 
 const scrypt = promisify(scryptCb) as (
   password: string,
@@ -44,7 +50,7 @@ export async function hashPassword(password: string): Promise<string> {
   return `scrypt$${salt.toString("hex")}$${hash.toString("hex")}`;
 }
 
-async function verifyPassword(password: string, stored: string): Promise<boolean> {
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [algo, saltHex, hashHex] = stored.split("$");
   if (algo !== "scrypt" || !saltHex || !hashHex) return false;
   const expected = Buffer.from(hashHex, "hex");
@@ -80,11 +86,6 @@ async function readLocal(): Promise<RawRecord | null> {
   }
 }
 
-async function writeLocal(creds: StoredCredentials) {
-  await mkdir(path.dirname(LOCAL_FILE), { recursive: true });
-  await writeFile(LOCAL_FILE, JSON.stringify(creds, null, 2), { encoding: "utf8", mode: 0o600 });
-}
-
 async function readBlob(): Promise<RawRecord | null> {
   const { blobs } = await list({ prefix: PREFIX, token: process.env.BLOB_READ_WRITE_TOKEN });
   if (!blobs.length) return null;
@@ -94,25 +95,10 @@ async function readBlob(): Promise<RawRecord | null> {
   return normalise(await res.json());
 }
 
-async function writeBlob(creds: StoredCredentials) {
-  const token = process.env.BLOB_READ_WRITE_TOKEN;
-  const written = await put(`${PREFIX}.json`, JSON.stringify(creds), {
-    access: "public",
-    contentType: "application/json",
-    addRandomSuffix: true, // unguessable URL; listing requires the server-side token
-    cacheControlMaxAge: 0,
-    token,
-  });
-  // Remove older copies — but never the one we just wrote.
-  const { blobs } = await list({ prefix: PREFIX, token });
-  for (const b of blobs) {
-    if (b.url !== written.url) await del(b.url, { token }).catch(() => {});
-  }
-}
-
 const hasBlobStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 
-async function readRaw(): Promise<RawRecord | null> {
+/** Legacy single-admin credentials file/blob, used once to seed the admin directory. */
+export async function readLegacyCredentials(): Promise<RawRecord | null> {
   try {
     return hasBlobStorage() ? await readBlob() : await readLocal();
   } catch (err) {
@@ -121,15 +107,10 @@ async function readRaw(): Promise<RawRecord | null> {
   }
 }
 
-async function saveCredentials(creds: StoredCredentials) {
-  if (hasBlobStorage()) await writeBlob(creds);
-  else await writeLocal(creds);
-}
-
-/** True when no custom password has ever been saved (still on bootstrap creds). */
+/** True when the root admin is still using the bootstrap/default password. */
 export async function isUsingBootstrapPassword(): Promise<boolean> {
-  const raw = await readRaw();
-  return !raw;
+  const dir = await readDirectory();
+  return dir.users.some((u) => u.version === "bootstrap" && !u.passwordHash);
 }
 
 /**
@@ -140,66 +121,65 @@ function bootstrapPassword(): string {
   return process.env.ADMIN_PASSWORD || "admin";
 }
 
+export function publicUser(user: AdminUserRecord) {
+  return {
+    id: user.id,
+    name: user.name,
+    username: user.username,
+    email: user.email,
+    role: user.role,
+    isActive: user.isActive,
+    mustChangePassword: user.mustChangePassword,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+  };
+}
+
 export async function getAccountInfo() {
-  const raw = await readRaw();
-  if (!raw) {
+  const dir = await readDirectory();
+  const root = dir.users.find((u) => u.id === "user-root") || dir.users[0];
+  if (!root || !root.passwordHash) {
     return {
-      username: process.env.ADMIN_USERNAME || "admin",
+      username: root?.username || process.env.ADMIN_USERNAME || "admin",
       isDefault: true,
       updatedAt: null as string | null,
     };
   }
   return {
-    username: raw.username || "admin",
+    username: root.username,
     isDefault: false,
-    updatedAt: raw.updatedAt ?? null,
+    updatedAt: root.updatedAt ?? null,
   };
 }
 
-/** Verify username/password. Transparently upgrades legacy plaintext records to a hash. */
-async function checkCredentials(username: string, password: string): Promise<StoredCredentials | null> {
-  const raw = await readRaw();
-  const uname = username.trim().toLowerCase();
+async function findUser(identifier: string): Promise<AdminUserRecord | null> {
+  const key = identifier.trim().toLowerCase();
+  if (!key) return null;
+  const dir = await readDirectory();
+  return (
+    dir.users.find((u) => u.username.toLowerCase() === key) ||
+    dir.users.find((u) => u.email.toLowerCase() === key) ||
+    null
+  );
+}
 
-  if (!raw) {
-    const expectedUser = (process.env.ADMIN_USERNAME || "admin").toLowerCase();
-    const okUser = safeEqualStr(uname, expectedUser);
-    const okPass = safeEqualStr(password, bootstrapPassword());
-    if (okUser && okPass) {
-      return { username: expectedUser, passwordHash: "", version: "bootstrap" };
-    }
-    return null;
-  }
-
-  const storedUser = (raw.username || "admin").trim().toLowerCase();
-  if (!safeEqualStr(uname, storedUser)) {
-    // Still run a hash to keep timing similar for unknown usernames.
+/** Verify a username or email + password against the admin directory. */
+async function checkCredentials(identifier: string, password: string): Promise<AdminUserRecord | null> {
+  const user = await findUser(identifier);
+  if (!user) {
+    // Keep timing similar for unknown usernames.
     await hashPassword(password);
     return null;
   }
-
-  if (typeof raw.passwordHash === "string") {
-    if (!(await verifyPassword(password, raw.passwordHash))) return null;
-    return {
-      username: raw.username || "admin",
-      passwordHash: raw.passwordHash,
-      version: raw.version || "v1",
-      updatedAt: raw.updatedAt,
-    };
+  if (!user.isActive) return null;
+  if (user.version === "bootstrap" && !user.passwordHash) {
+    return safeEqualStr(identifier.trim().toLowerCase(), user.username.toLowerCase()) &&
+      safeEqualStr(password, bootstrapPassword())
+      ? user
+      : null;
   }
-
-  // Legacy plaintext record → verify then migrate to a hash.
-  if (typeof raw.password === "string" && safeEqualStr(password, raw.password)) {
-    const upgraded: StoredCredentials = {
-      username: raw.username || "admin",
-      passwordHash: await hashPassword(password),
-      version: randomBytes(8).toString("hex"),
-      updatedAt: new Date().toISOString(),
-    };
-    await saveCredentials(upgraded);
-    return upgraded;
-  }
-  return null;
+  if (!user.passwordHash) return null;
+  return (await verifyPassword(password, user.passwordHash)) ? user : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -295,14 +275,19 @@ export async function login(
     };
   }
 
-  const creds = await checkCredentials(username, password);
-  if (!creds) {
+  const user = await checkCredentials(username, password);
+  if (!user) {
     recordFailure(key);
     return { success: false, error: "Invalid username or password." };
   }
 
   attempts.delete(key);
-  await setSessionCookie({ sub: creds.username, v: creds.version });
+  await setSessionCookie({
+    sub: user.username,
+    v: user.version,
+    uid: user.id,
+    role: user.role,
+  });
   return { success: true };
 }
 
@@ -311,23 +296,35 @@ export async function logout() {
   jar.delete(SESSION_COOKIE);
 }
 
-/** Returns the active session or null. Also checks the credential version. */
+/** Returns the active session or null. Re-checks that the user is active and still on this version. */
 export async function getSession(): Promise<SessionPayload | null> {
   const jar = await cookies();
   const session = await verifySession(jar.get(SESSION_COOKIE)?.value);
   if (!session) return null;
-  const raw = await readRaw();
-  const currentVersion = raw ? raw.version || "v1" : "bootstrap";
-  // Legacy plaintext records have no version; accept until they are migrated.
-  if (raw && !raw.passwordHash) return session;
-  if (!safeEqualStr(session.v, currentVersion)) return null;
-  return session;
+  const dir = await readDirectory();
+  const user = (session.uid && dir.users.find((u) => u.id === session.uid)) ||
+    dir.users.find((u) => u.username.toLowerCase() === session.sub.toLowerCase());
+  if (!user || !user.isActive) return null;
+  if (!safeEqualStr(session.v, user.version)) return null;
+  return {
+    ...session,
+    sub: user.username,
+    uid: user.id,
+    role: user.role,
+  };
 }
 
 export class UnauthorizedError extends Error {
   constructor() {
     super("Unauthorized");
     this.name = "UnauthorizedError";
+  }
+}
+
+export class ForbiddenError extends Error {
+  constructor() {
+    super("Forbidden");
+    this.name = "ForbiddenError";
   }
 }
 
@@ -343,6 +340,47 @@ export async function requireAdmin(opts: { allowBootstrap?: boolean } = {}): Pro
   return s;
 }
 
+/** Throw unless the signed-in user's role has the requested permission. */
+export async function requirePermission(permission: Permission): Promise<SessionPayload> {
+  const s = await requireAdmin();
+  const dir = await readDirectory();
+  const perms = permissionsForRole(dir.roles, s.role || "");
+  if (!perms.includes(permission)) throw new ForbiddenError();
+  return s;
+}
+
+export function validateNewPassword(newPassword: string): string | null {
+  if (typeof newPassword !== "string" || newPassword.length < 10) {
+    return "New password must be at least 10 characters long.";
+  }
+  if (newPassword.length > 256) return "New password is too long.";
+  if (newPassword.toLowerCase() === "admin" || newPassword.toLowerCase() === "password1234") {
+    return "That password is too common. Pick something unique.";
+  }
+  return null;
+}
+
+export async function setUserPassword(
+  userId: string,
+  newPassword: string,
+): Promise<{ success: true } | { success: false; error: string }> {
+  const err = validateNewPassword(newPassword);
+  if (err) return { success: false, error: err };
+  const hash = await hashPassword(newPassword);
+  const version = randomBytes(8).toString("hex");
+  const now = new Date().toISOString();
+  const ok = await mutateDirectory((dir) => {
+    const user = dir.users.find((u) => u.id === userId);
+    if (!user) return false;
+    user.passwordHash = hash;
+    user.version = version;
+    user.mustChangePassword = false;
+    user.updatedAt = now;
+    return true;
+  });
+  return ok ? { success: true } : { success: false, error: "User not found." };
+}
+
 export async function changePassword(
   currentPassword: string,
   newPassword: string,
@@ -350,28 +388,23 @@ export async function changePassword(
 ): Promise<{ success: true; username: string } | { success: false; error: string }> {
   const session = await requireAdmin({ allowBootstrap: true });
 
-  if (typeof newPassword !== "string" || newPassword.length < 10) {
-    return { success: false, error: "New password must be at least 10 characters long." };
-  }
-  if (newPassword.length > 256) {
-    return { success: false, error: "New password is too long." };
-  }
-  if (newPassword.toLowerCase() === "admin" || newPassword.toLowerCase() === "password1234") {
-    return { success: false, error: "That password is too common. Pick something unique." };
-  }
+  const err = validateNewPassword(newPassword);
+  if (err) return { success: false, error: err };
 
   const key = `chpw:${await clientIp()}`;
   if (isLocked(key) > 0) {
     return { success: false, error: "Too many failed attempts. Try again later." };
   }
 
-  const verified = await checkCredentials(session.sub, currentPassword);
+  const user = await findUser(session.sub);
+  if (!user) return { success: false, error: "Account not found." };
+  const verified = await checkCredentials(user.username, currentPassword);
   if (!verified) {
     recordFailure(key);
     return { success: false, error: "The current password you entered is incorrect." };
   }
 
-  const username = (newUsername ?? verified.username).trim();
+  const username = (newUsername ?? user.username).trim();
   if (!/^[a-zA-Z0-9._@-]{3,64}$/.test(username)) {
     return {
       success: false,
@@ -379,14 +412,22 @@ export async function changePassword(
     };
   }
 
-  const updated: StoredCredentials = {
-    username,
-    passwordHash: await hashPassword(newPassword),
-    version: randomBytes(8).toString("hex"),
-    updatedAt: new Date().toISOString(),
-  };
-  await saveCredentials(updated);
-  // Re-issue this admin's session with the new version; all other sessions are now invalid.
-  await setSessionCookie({ sub: updated.username, v: updated.version });
+  const passwordHash = await hashPassword(newPassword);
+  const version = randomBytes(8).toString("hex");
+  const now = new Date().toISOString();
+  await mutateDirectory((dir) => {
+    const target = dir.users.find((u) => u.id === user.id);
+    if (!target) return;
+    if (dir.users.some((u) => u.id !== target.id && u.username.toLowerCase() === username.toLowerCase())) {
+      throw new Error("That username is already taken.");
+    }
+    target.username = username;
+    target.passwordHash = passwordHash;
+    target.version = version;
+    target.mustChangePassword = false;
+    target.updatedAt = now;
+  });
+  // Re-issue this admin's session with the new version; other sessions for this user are invalidated.
+  await setSessionCookie({ sub: username, v: version, uid: user.id, role: user.role });
   return { success: true, username };
 }

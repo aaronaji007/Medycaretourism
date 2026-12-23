@@ -49,13 +49,13 @@ export default function AdminLoginPage() {
           >
             <label className="block">
               <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-ink/55">
-                Username
+                Username or Email
               </span>
               <input
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 autoComplete="username"
-                placeholder="admin"
+                placeholder="admin or name@clinic.com"
                 className="mt-1.5 w-full rounded-sm border border-line bg-white/50 dark:bg-paper-deep/60 px-3 py-2.5 text-sm text-ink outline-none focus:border-ink"
               />
             </label>

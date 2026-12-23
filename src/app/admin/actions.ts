@@ -3,16 +3,33 @@
 import { db } from "@/prisma/db";
 import type { FieldInputTypes, FieldOutputTypes } from "@/prisma/contract.d";
 import { revalidatePath } from "next/cache";
+import { randomBytes } from "crypto";
 import {
+  hashPassword,
   requireAdmin,
+  requirePermission,
   login,
   logout,
   getSession,
   getAccountInfo,
   changePassword,
+  setUserPassword,
+  publicUser,
+  validateNewPassword,
   clientIp,
   rateLimit,
 } from "@/lib/server-admin-auth";
+import { mutateDirectory, newId, readDirectory } from "@/lib/admin-directory";
+import {
+  ALL_PERMISSIONS,
+  permissionsForRole,
+  type AdminDirectory,
+  type AdminRoleRecord,
+  type AdminUserRecord,
+  type CustomerRoleRecord,
+  type PatientRecord,
+  type Permission,
+} from "@/lib/admin-permissions";
 
 /*
  * SECURITY NOTE
@@ -166,7 +183,16 @@ export async function logoutAdminAction() {
 export async function getAdminSessionAction() {
   const s = await getSession();
   if (!s) return { authed: false as const };
-  return { authed: true as const, username: s.sub, mustChangePassword: s.v === "bootstrap" };
+  const dir = await readDirectory();
+  const user = dir.users.find((u) => u.id === s.uid || u.username === s.sub);
+  return {
+    authed: true as const,
+    username: s.sub,
+    name: user?.name || "Administrator",
+    role: s.role || user?.role || "Admin",
+    permissions: permissionsForRole(dir.roles, s.role || user?.role || ""),
+    mustChangePassword: s.v === "bootstrap" || Boolean(user?.mustChangePassword),
+  };
 }
 
 export async function getAdminAccountInfoAction() {
@@ -405,4 +431,358 @@ export async function createSubscriberDb(email: string) {
   } catch {
     return { ok: false };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Admin directory: users, roles, patient records (Bluemoon-style modules)
+// ---------------------------------------------------------------------------
+
+const EMAIL_OR_USER_RE = /^[a-zA-Z0-9._@+-]{3,254}$/;
+const USERS_PERMISSION: Permission = "users:manage";
+const ROLES_PERMISSION: Permission = "roles:manage";
+const PATIENTS_PERMISSION: Permission = "patients:manage";
+
+export type AdminDirectoryData = {
+  roles: AdminRoleRecord[];
+  users: ReturnType<typeof publicUser>[];
+  customerRoles: CustomerRoleRecord[];
+  patients: PatientRecord[];
+  permissions: Permission[];
+};
+
+export async function fetchAdminDirectoryAction(): Promise<AdminDirectoryData> {
+  const s = await requireAdmin();
+  const dir = await readDirectory();
+  return {
+    roles: dir.roles,
+    users: dir.users.map(publicUser),
+    customerRoles: dir.customerRoles,
+    patients: dir.patients,
+    permissions: permissionsForRole(dir.roles, s.role || ""),
+  };
+}
+
+// --- Admin roles & permissions ---
+
+export async function createAdminRoleAction(data: {
+  name: string;
+  description: string;
+  permissions: string[];
+}) {
+  await requirePermission(ROLES_PERMISSION);
+  const d = asObj(data);
+  const name = str(d.name, 80);
+  if (!name) throw new Error("Role name is required.");
+  const permissions = strArr(d.permissions, ALL_PERMISSIONS.length, 40).filter(
+    (p): p is Permission => (ALL_PERMISSIONS as readonly string[]).includes(p),
+  );
+  const role: AdminRoleRecord = {
+    id: newId("role"),
+    name,
+    description: str(d.description, 300),
+    permissions,
+    createdAt: new Date().toISOString(),
+  };
+  await mutateDirectory((dir: AdminDirectory) => {
+    if (dir.roles.some((r) => r.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error("A role with that name already exists.");
+    }
+    dir.roles.push(role);
+  });
+  return role;
+}
+
+export async function updateAdminRoleAction(data: {
+  id: string;
+  name: string;
+  description: string;
+  permissions: string[];
+}) {
+  await requirePermission(ROLES_PERMISSION);
+  const d = asObj(data);
+  const id = str(d.id, 64);
+  const name = str(d.name, 80);
+  if (!id || !name) throw new Error("Role ID and name are required.");
+  const permissions = strArr(d.permissions, ALL_PERMISSIONS.length, 40).filter(
+    (p): p is Permission => (ALL_PERMISSIONS as readonly string[]).includes(p),
+  );
+  await mutateDirectory((dir: AdminDirectory) => {
+    const role = dir.roles.find((r) => r.id === id);
+    if (!role) throw new Error("Role not found.");
+    if (role.name === "Admin" && name !== "Admin") throw new Error("The Admin role cannot be renamed.");
+    if (dir.roles.some((r) => r.id !== id && r.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error("A role with that name already exists.");
+    }
+    role.name = name;
+    role.description = str(d.description, 300);
+    role.permissions = role.name === "Admin" ? [...ALL_PERMISSIONS] : permissions;
+  });
+  return { ok: true };
+}
+
+export async function deleteAdminRoleAction(id: string) {
+  await requirePermission(ROLES_PERMISSION);
+  const roleId = str(id, 64);
+  await mutateDirectory((dir: AdminDirectory) => {
+    const role = dir.roles.find((r) => r.id === roleId);
+    if (!role) throw new Error("Role not found.");
+    if (role.name === "Admin") throw new Error("The Admin role cannot be deleted.");
+    if (dir.users.some((u) => u.role === role.name)) {
+      throw new Error("Reassign users with this role before deleting it.");
+    }
+    dir.roles = dir.roles.filter((r) => r.id !== roleId);
+  });
+  return { ok: true };
+}
+
+// --- Admin users (real login accounts) ---
+
+export async function createAdminUserAction(data: {
+  name: string;
+  username: string;
+  email: string;
+  role: string;
+  password: string;
+}) {
+  await requirePermission(USERS_PERMISSION);
+  const d = asObj(data);
+  const name = str(d.name, 120);
+  const username = str(d.username, 64).toLowerCase();
+  const email = str(d.email, 254).toLowerCase();
+  const role = str(d.role, 80) || "Staff";
+  const password = typeof d.password === "string" ? d.password : "";
+  if (!name || !username || !EMAIL_OR_USER_RE.test(username)) {
+    throw new Error("Provide a name and a valid username (3+ letters/numbers).");
+  }
+  if (email && !EMAIL_RE.test(email)) throw new Error("Invalid email address.");
+  const pwdError = validateNewPassword(password);
+  if (pwdError) throw new Error(pwdError);
+
+  const passwordHash = await hashPassword(password);
+  const now = new Date().toISOString();
+  const user: AdminUserRecord = {
+    id: newId("user"),
+    name,
+    username,
+    email,
+    passwordHash,
+    role,
+    isActive: true,
+    mustChangePassword: false,
+    version: randomBytes(8).toString("hex"),
+    createdAt: now,
+    updatedAt: null,
+  };
+  await mutateDirectory((dir: AdminDirectory) => {
+    if (!dir.roles.some((r) => r.name.toLowerCase() === role.toLowerCase())) {
+      throw new Error("Select a valid role.");
+    }
+    if (
+      dir.users.some(
+        (u) => u.username.toLowerCase() === username || (email && u.email.toLowerCase() === email),
+      )
+    ) {
+      throw new Error("A user with that username or email already exists.");
+    }
+    dir.users.push(user);
+  });
+  return publicUser(user);
+}
+
+export async function updateAdminUserAction(data: {
+  id: string;
+  name?: string;
+  username?: string;
+  email?: string;
+  role?: string;
+  isActive?: boolean;
+}) {
+  await requirePermission(USERS_PERMISSION);
+  const d = asObj(data);
+  const id = str(d.id, 64);
+  if (!id) throw new Error("User ID is required.");
+  let invalidateSessions = false;
+  await mutateDirectory((dir: AdminDirectory) => {
+    const user = dir.users.find((u) => u.id === id);
+    if (!user) throw new Error("User not found.");
+    if ("name" in d) user.name = str(d.name, 120) || user.name;
+    if ("username" in d) {
+      const username = str(d.username, 64).toLowerCase();
+      if (!EMAIL_OR_USER_RE.test(username)) throw new Error("Invalid username.");
+      if (dir.users.some((u) => u.id !== id && u.username.toLowerCase() === username)) {
+        throw new Error("That username is already taken.");
+      }
+      user.username = username;
+      invalidateSessions = true;
+    }
+    if ("email" in d) {
+      const email = str(d.email, 254).toLowerCase();
+      if (email && !EMAIL_RE.test(email)) throw new Error("Invalid email address.");
+      if (email && dir.users.some((u) => u.id !== id && u.email.toLowerCase() === email)) {
+        throw new Error("That email is already in use.");
+      }
+      user.email = email;
+    }
+    if ("role" in d) {
+      const role = str(d.role, 80);
+      if (!dir.roles.some((r) => r.name.toLowerCase() === role.toLowerCase())) {
+        throw new Error("Select a valid role.");
+      }
+      const nextRole = dir.roles.find((r) => r.name.toLowerCase() === role.toLowerCase())!.name;
+      if (nextRole !== user.role) invalidateSessions = true;
+      user.role = nextRole;
+    }
+    if ("isActive" in d) {
+      if (user.id === "user-root" && d.isActive === false) {
+        throw new Error("The primary admin account cannot be deactivated.");
+      }
+      if (Boolean(d.isActive) !== user.isActive) invalidateSessions = true;
+      user.isActive = Boolean(d.isActive);
+    }
+    if (invalidateSessions) user.version = randomBytes(8).toString("hex");
+    user.updatedAt = new Date().toISOString();
+  });
+  return { ok: true };
+}
+
+export async function deleteAdminUserAction(id: string) {
+  await requirePermission(USERS_PERMISSION);
+  const userId = str(id, 64);
+  await mutateDirectory((dir: AdminDirectory) => {
+    const user = dir.users.find((u) => u.id === userId);
+    if (!user) throw new Error("User not found.");
+    if (user.id === "user-root") throw new Error("The primary admin account cannot be deleted.");
+    dir.users = dir.users.filter((u) => u.id !== userId);
+  });
+  return { ok: true };
+}
+
+export async function adminResetUserPasswordAction(data: { id: string; newPassword: string }) {
+  await requirePermission(USERS_PERMISSION);
+  const d = asObj(data);
+  const result = await setUserPassword(str(d.id, 64), typeof d.newPassword === "string" ? d.newPassword : "");
+  if (!result.success) throw new Error(result.error);
+  return { ok: true };
+}
+
+// --- Customer / patient roles & records ---
+
+export async function createCustomerRoleAction(data: {
+  name: string;
+  description: string;
+  permissions: string[];
+}) {
+  await requirePermission(PATIENTS_PERMISSION);
+  const d = asObj(data);
+  const name = str(d.name, 80);
+  if (!name) throw new Error("Role name is required.");
+  const role: CustomerRoleRecord = {
+    id: newId("crole"),
+    name,
+    description: str(d.description, 300),
+    permissions: strArr(d.permissions, 20, 60),
+    createdAt: new Date().toISOString(),
+  };
+  await mutateDirectory((dir: AdminDirectory) => {
+    if (dir.customerRoles.some((r) => r.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error("A role with that name already exists.");
+    }
+    dir.customerRoles.push(role);
+  });
+  return role;
+}
+
+export async function updateCustomerRoleAction(data: {
+  id: string;
+  name: string;
+  description: string;
+  permissions: string[];
+}) {
+  await requirePermission(PATIENTS_PERMISSION);
+  const d = asObj(data);
+  const id = str(d.id, 64);
+  const name = str(d.name, 80);
+  if (!id || !name) throw new Error("Role ID and name are required.");
+  await mutateDirectory((dir: AdminDirectory) => {
+    const role = dir.customerRoles.find((r) => r.id === id);
+    if (!role) throw new Error("Role not found.");
+    if (dir.customerRoles.some((r) => r.id !== id && r.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error("A role with that name already exists.");
+    }
+    role.name = name;
+    role.description = str(d.description, 300);
+    role.permissions = strArr(d.permissions, 20, 60);
+  });
+  return { ok: true };
+}
+
+export async function deleteCustomerRoleAction(id: string) {
+  await requirePermission(PATIENTS_PERMISSION);
+  const roleId = str(id, 64);
+  await mutateDirectory((dir: AdminDirectory) => {
+    dir.customerRoles = dir.customerRoles.filter((r) => r.id !== roleId);
+  });
+  return { ok: true };
+}
+
+export async function createPatientAction(data: {
+  name: string;
+  email: string;
+  phone: string;
+  role?: string;
+}) {
+  await requirePermission(PATIENTS_PERMISSION);
+  const d = asObj(data);
+  const name = str(d.name, 120);
+  const email = str(d.email, 254).toLowerCase();
+  if (!name || !EMAIL_RE.test(email)) throw new Error("Provide a name and a valid email.");
+  const patient: PatientRecord = {
+    id: newId("pat"),
+    name,
+    email,
+    phone: str(d.phone, 40),
+    role: str(d.role, 80),
+    isActive: true,
+    joinDate: new Date().toISOString(),
+  };
+  await mutateDirectory((dir: AdminDirectory) => {
+    dir.patients.unshift(patient);
+  });
+  return patient;
+}
+
+export async function updatePatientAction(data: {
+  id: string;
+  name?: string;
+  email?: string;
+  phone?: string;
+  role?: string;
+  isActive?: boolean;
+}) {
+  await requirePermission(PATIENTS_PERMISSION);
+  const d = asObj(data);
+  const id = str(d.id, 64);
+  await mutateDirectory((dir: AdminDirectory) => {
+    const patient = dir.patients.find((p) => p.id === id);
+    if (!patient) throw new Error("Patient record not found.");
+    if ("name" in d) patient.name = str(d.name, 120) || patient.name;
+    if ("email" in d) {
+      const email = str(d.email, 254).toLowerCase();
+      if (!EMAIL_RE.test(email)) throw new Error("Invalid email address.");
+      patient.email = email;
+    }
+    if ("phone" in d) patient.phone = str(d.phone, 40);
+    if ("role" in d) patient.role = str(d.role, 80);
+    if ("isActive" in d) patient.isActive = Boolean(d.isActive);
+  });
+  return { ok: true };
+}
+
+export async function deletePatientAction(id: string) {
+  await requirePermission(PATIENTS_PERMISSION);
+  const patientId = str(id, 64);
+  await mutateDirectory((dir: AdminDirectory) => {
+    dir.patients = dir.patients.filter((p) => p.id !== patientId);
+  });
+  return { ok: true };
 }

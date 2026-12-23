@@ -7,6 +7,7 @@ import {
   logoutAdminAction,
   getAdminSessionAction,
 } from "@/app/admin/actions";
+import type { Permission } from "./admin-permissions";
 
 /**
  * Client-side view of the admin session.
@@ -18,19 +19,33 @@ import {
 export function useAdminAuth() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [mustChangePassword, setMustChangePassword] = useState(false);
+  const [name, setName] = useState("Administrator");
+  const [role, setRole] = useState("Admin");
+  const [permissions, setPermissions] = useState<Permission[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const router = useRouter();
 
+  const applySession = useCallback((s: Awaited<ReturnType<typeof getAdminSessionAction>>) => {
+    setAuthed(s.authed);
+    if (s.authed) {
+      setMustChangePassword(s.mustChangePassword);
+      setName(s.name);
+      setRole(s.role);
+      setPermissions(s.permissions);
+    } else {
+      setMustChangePassword(false);
+      setPermissions([]);
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
-      const s = await getAdminSessionAction();
-      setAuthed(s.authed);
-      setMustChangePassword(s.authed ? s.mustChangePassword : false);
+      applySession(await getAdminSessionAction());
     } catch {
       setAuthed(false);
     }
-  }, []);
+  }, [applySession]);
 
   useEffect(() => {
     let active = true;
@@ -41,9 +56,7 @@ export function useAdminAuth() {
     }
     getAdminSessionAction()
       .then((s) => {
-        if (!active) return;
-        setAuthed(s.authed);
-        setMustChangePassword(s.authed ? s.mustChangePassword : false);
+        if (active) applySession(s);
       })
       .catch(() => {
         if (active) setAuthed(false);
@@ -51,7 +64,7 @@ export function useAdminAuth() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [applySession]);
 
   useEffect(() => {
     if (authed === false && window.location.pathname !== "/admin/login") {
@@ -91,5 +104,5 @@ export function useAdminAuth() {
     }
   }, [router]);
 
-  return { authed, mustChangePassword, refresh, login, logout, loading, error };
+  return { authed, mustChangePassword, name, role, permissions, refresh, login, logout, loading, error };
 }

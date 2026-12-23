@@ -14,6 +14,8 @@ export const SESSION_TTL_SECONDS = 60 * 60 * 8; // 8 hours
 export interface SessionPayload {
   sub: string; // admin username
   v: string; // credential version — changes on password change, invalidating old sessions
+  role?: string; // role name for role-based access control
+  uid?: string; // stable user id
   exp: number; // unix seconds
 }
 
@@ -81,6 +83,8 @@ export async function verifySession(token: string | undefined | null): Promise<S
     const payload = JSON.parse(new TextDecoder().decode(fromB64url(body))) as SessionPayload;
     if (typeof payload.exp !== "number" || payload.exp < Math.floor(Date.now() / 1000)) return null;
     if (typeof payload.sub !== "string" || typeof payload.v !== "string") return null;
+    if (payload.role !== undefined && typeof payload.role !== "string") return null;
+    if (payload.uid !== undefined && typeof payload.uid !== "string") return null;
     return payload;
   } catch {
     return null;

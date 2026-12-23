@@ -11,6 +11,10 @@ import {
   type SpecialtyRow,
   type PackageRow,
 } from "./actions";
+import UserManagementPanel from "./UserManagementPanel";
+import PatientManagementPanel from "./PatientManagementPanel";
+import ReportsPanel from "./ReportsPanel";
+import type { Permission } from "@/lib/admin-permissions";
 
 type Tab =
   | "overview"
@@ -26,28 +30,36 @@ type Tab =
   | "photos"
   | "inquiries"
   | "audience"
+  | "users"
+  | "patients"
+  | "reports"
   | "security";
 
-const tabs: { id: Tab; label: string; badge?: string }[] = [
+const tabs: { id: Tab; label: string; badge?: string; permission?: string }[] = [
   { id: "overview", label: "Overview" },
-  { id: "specialties", label: "Surgeries & Specialties", badge: "DB" },
-  { id: "packages", label: "Care Packages", badge: "DB" },
-  { id: "site-copy", label: "Hero & Copy" },
-  { id: "stats", label: "Metrics & Trust" },
-  { id: "journey", label: "Patient Journey" },
-  { id: "testimonials", label: "Testimonials" },
-  { id: "faqs", label: "FAQs" },
-  { id: "journal", label: "Journal / Blog" },
-  { id: "footer", label: "Contacts & Footer" },
-  { id: "photos", label: "Media Library" },
+  { id: "reports", label: "Reports", badge: "NEW" },
+  { id: "users", label: "User Management", badge: "NEW" },
+  { id: "patients", label: "Patient Management", badge: "NEW" },
+  { id: "specialties", label: "Surgeries & Specialties", badge: "DB", permission: "content:manage" },
+  { id: "packages", label: "Care Packages", badge: "DB", permission: "content:manage" },
+  { id: "site-copy", label: "Hero & Copy", permission: "content:manage" },
+  { id: "stats", label: "Metrics & Trust", permission: "content:manage" },
+  { id: "journey", label: "Patient Journey", permission: "content:manage" },
+  { id: "testimonials", label: "Testimonials", permission: "content:manage" },
+  { id: "faqs", label: "FAQs", permission: "content:manage" },
+  { id: "journal", label: "Journal / Blog", permission: "content:manage" },
+  { id: "footer", label: "Contacts & Footer", permission: "content:manage" },
+  { id: "photos", label: "Media Library", permission: "content:manage" },
   { id: "inquiries", label: "Inquiries Inbox" },
   { id: "audience", label: "Subscribers" },
   { id: "security", label: "Security & Password", badge: "AUTH" },
 ];
 
 export default function AdminDashboard() {
-  const { authed, logout, mustChangePassword, refresh } = useAdminAuth();
+  const { authed, logout, mustChangePassword, refresh, name, role, permissions } = useAdminAuth();
   const [tab, setTab] = useState<Tab>("overview");
+  const can = (p: string) => permissions.includes(p as Permission) || role === "Admin";
+  const visibleTabs = tabs.filter((t) => !t.permission || can(t.permission));
 
   if (authed !== true) {
     return (
@@ -93,7 +105,10 @@ export default function AdminDashboard() {
             MedyCare 2₹ism Management Console
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-ink/70">
-            Control surgeries, procedures, care packages, testimonials, FAQs, and site-wide copy. Changes are saved to the database and global storage instantly.
+            Control content, users &amp; roles, patient records, reports and site-wide copy. Changes are saved to the database and global storage instantly.
+          </p>
+          <p className="mt-1 font-mono text-[10px] uppercase tracking-wider text-ink/50">
+            Signed in as {name} <span className="text-signal">({role})</span>
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -121,7 +136,7 @@ export default function AdminDashboard() {
       </div>
 
       <nav className="mt-6 flex flex-wrap gap-1.5" aria-label="Admin sections">
-        {tabs.map((t) => (
+        {visibleTabs.map((t) => (
           <button
             key={t.id}
             onClick={() => setTab(t.id)}
@@ -146,6 +161,9 @@ export default function AdminDashboard() {
 
       <div className="mt-8">
         {tab === "overview" && <Overview onSelectTab={setTab} />}
+        {tab === "reports" && <ReportsPanel />}
+        {tab === "users" && <UserManagementPanel permissions={permissions} />}
+        {tab === "patients" && <PatientManagementPanel permissions={permissions} />}
         {tab === "specialties" && <SpecialtiesEditor />}
         {tab === "packages" && <PackagesEditor />}
         {tab === "site-copy" && <SiteCopyEditor />}
@@ -262,6 +280,27 @@ function Overview({ onSelectTab }: { onSelectTab: (t: Tab) => void }) {
               Direct shortcuts to edit the highest-traffic elements on the platform.
             </p>
             <div className="mt-4 space-y-2">
+              <button
+                onClick={() => onSelectTab("reports")}
+                className="w-full text-left rounded-sm border border-line bg-paper-deep/40 px-3 py-2 text-xs text-ink hover:border-ink transition-colors flex items-center justify-between"
+              >
+                <span>📊 Reports &amp; CSV Export</span>
+                <span className="font-mono text-[10px] text-signal font-semibold">NEW</span>
+              </button>
+              <button
+                onClick={() => onSelectTab("users")}
+                className="w-full text-left rounded-sm border border-line bg-paper-deep/40 px-3 py-2 text-xs text-ink hover:border-ink transition-colors flex items-center justify-between"
+              >
+                <span>👥 User Management &amp; Roles</span>
+                <span className="font-mono text-[10px] text-signal font-semibold">NEW</span>
+              </button>
+              <button
+                onClick={() => onSelectTab("patients")}
+                className="w-full text-left rounded-sm border border-line bg-paper-deep/40 px-3 py-2 text-xs text-ink hover:border-ink transition-colors flex items-center justify-between"
+              >
+                <span>🗂 Patient Management</span>
+                <span className="font-mono text-[10px] text-signal font-semibold">NEW</span>
+              </button>
               <button
                 onClick={() => onSelectTab("specialties")}
                 className="w-full text-left rounded-sm border border-line bg-paper-deep/40 px-3 py-2 text-xs text-ink hover:border-ink transition-colors flex items-center justify-between"
